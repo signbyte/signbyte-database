@@ -338,10 +338,26 @@ BEGIN
     PERFORM pg_temp.deny('authbyte_public', 'SELECT count(*) FROM rolebyte.product_account');
     PERFORM pg_temp.deny('authbyte_public', 'SELECT count(*) FROM rolebyte.tenant_product');
 
+    -- The catalog is also written from a service's declaration, but only inside it: the
+    -- function that does it is run by nobody directly, so the register's role cannot put a
+    -- product into the catalog without the declaration's own checks.
+    IF has_function_privilege('rolebyte_public',
+           'rolebyte.declared_products_apply(text, jsonb, jsonb, text[], text[], text[])', 'EXECUTE') THEN
+        RAISE EXCEPTION 'ROLE LEAK: the register''s role may run rolebyte.declared_products_apply';
+    END IF;
+    IF has_function_privilege('authbyte_public',
+           'rolebyte.declared_products_apply(text, jsonb, jsonb, text[], text[], text[])', 'EXECUTE') THEN
+        RAISE EXCEPTION 'ROLE LEAK: another service''s role may run rolebyte.declared_products_apply';
+    END IF;
+    PERFORM pg_temp.deny('rolebyte_public',
+        'SELECT rolebyte.declared_products_apply(''svc:x'', ''[]''::jsonb, ''[]''::jsonb, ''{}''::text[], ''{}''::text[], ''{}''::text[])');
+    PERFORM pg_temp.deny('authbyte_public',
+        'SELECT rolebyte.declared_products_apply(''svc:x'', ''[]''::jsonb, ''[]''::jsonb, ''{}''::text[], ''{}''::text[], ''{}''::text[])');
+
     -- The helpers: no service's role may run any of them.
     FOREACH v_proc IN ARRAY ARRAY['deployment_door_refusal(text, text)', 'door_first_run_refusal(text, text)',
                                   'door_enter(jsonb, boolean, boolean)', 'product_offered(text)',
-                                  'product_accounts_follow(text, text, text[])', 'door_entitle(text, text, text, text)',
+                                  'product_accounts_follow(text, text, text[], text[])', 'door_entitle(text, text, text, text)',
                                   'door_revoke_row(text, text, text, text)', 'door_topo(text[])',
                                   'door_ticked(text, text)', 'door_need_missing(text, text)',
                                   'door_tick(text, text, text, boolean)', 'door_product_give(text, text, text)',

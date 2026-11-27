@@ -21,7 +21,8 @@
 --
 -- Two procedures take no caller's check. `local_company_follow` is run by the register
 -- for itself at its start. `products_register` is run as the location's owner and is
--- granted to nobody.
+-- granted to nobody. The catalog is also written, within the rights a service's
+-- declaration is given, by `declared_products_apply`, which only `service_declare` calls.
 
 -- door_name — a name the door accepts, trimmed: a JSON string of 1 to 200 characters
 -- with no control character after trimming. NULL for anything else.
@@ -447,6 +448,18 @@ $$;
 
 REVOKE ALL ON FUNCTION rolebyte.door_company_json(text, boolean) FROM PUBLIC;
 
+-- The catalog of products: its four tables are written by the owner's statement
+-- `rolebyte.products_register` and by a service's declaration through
+-- `rolebyte.service_declare`.
+COMMENT ON TABLE rolebyte.product IS
+    'A product on offer. Written by the owner''s statement rolebyte.products_register and by a service''s declaration through rolebyte.service_declare.';
+COMMENT ON TABLE rolebyte.product_entitlement IS
+    'What a product gives: a service, or one feature of it. Written by the owner''s statement rolebyte.products_register and by a service''s declaration through rolebyte.service_declare.';
+COMMENT ON TABLE rolebyte.product_requirement IS
+    'The products a product needs. Written by the owner''s statement rolebyte.products_register and by a service''s declaration through rolebyte.service_declare.';
+COMMENT ON TABLE rolebyte.product_account IS
+    'A service account listed for a product, with the levels it holds in companies that have the product. Written by the owner''s statement rolebyte.products_register and by a service''s declaration through rolebyte.service_declare.';
+
 -- product_accounts_follow — make a company's service accounts match the products it has.
 -- The wanted members are the accounts listed for any product ticked for the company; an
 -- account wanted through several products holds the union of their levels.
@@ -466,6 +479,10 @@ REVOKE ALL ON FUNCTION rolebyte.door_company_json(text, boolean) FROM PUBLIC;
 -- ticked product lists now. Such an account is ended exactly as one is that is listed but
 -- not wanted, by the same loop below.
 --
+-- When `p_only` is not null, every step above acts only on the accounts whose subject
+-- key is in it: no other account of the company is made, made active, given or
+-- deprived of a level, or ended. When it is null, every listed account is followed.
+--
 -- Before an account is ended the company's last-administrator guard is asked
 -- (`administrator_removal_refusal`); if it refuses, the whole act is raised as
 -- `membership:conflict`, 'a company keeps at least one administrator', and nothing stands.
@@ -476,9 +493,11 @@ REVOKE ALL ON FUNCTION rolebyte.door_company_json(text, boolean) FROM PUBLIC;
 -- active again, the keys ended, and whether anything changed at all, a level granted or
 -- revoked included.
 DROP FUNCTION IF EXISTS rolebyte.product_accounts_follow(text, text);
+DROP FUNCTION IF EXISTS rolebyte.product_accounts_follow(text, text, text[]);
 
 CREATE OR REPLACE FUNCTION rolebyte.product_accounts_follow(p_actor text, p_tenant text,
-                                                            p_ended text[] DEFAULT '{}'::text[])
+                                                            p_ended text[] DEFAULT '{}'::text[],
+                                                            p_only text[] DEFAULT NULL)
 RETURNS jsonb
 LANGUAGE plpgsql
 VOLATILE
@@ -504,6 +523,7 @@ BEGIN
                (array_agg(pa.display_name ORDER BY pa.product_key COLLATE "C"))[1] AS display_name
           FROM rolebyte.product_account pa
          WHERE rolebyte.door_ticked(p_tenant, pa.product_key)
+           AND (p_only IS NULL OR pa.subject_key = ANY (p_only))
          GROUP BY pa.subject_key
          ORDER BY pa.subject_key COLLATE "C"
     LOOP
@@ -590,6 +610,7 @@ BEGIN
           FROM rolebyte.user_account u
          WHERE u.tenant_id = p_tenant
            AND u.status <> 'revoked'
+           AND (p_only IS NULL OR u.subject_key = ANY (p_only))
            AND (EXISTS (SELECT 1 FROM rolebyte.product_account pa WHERE pa.subject_key = u.subject_key)
                 OR u.subject_key = ANY (COALESCE(p_ended, '{}'::text[])))
            AND NOT EXISTS (SELECT 1
@@ -652,7 +673,7 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION rolebyte.product_accounts_follow(text, text, text[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION rolebyte.product_accounts_follow(text, text, text[], text[]) FROM PUBLIC;
 
 -- door_product_json — a product as `products_register` reads one: its key and name, what
 -- it gives, what it needs and its accounts, each list in a fixed order, so that two
@@ -1649,7 +1670,9 @@ GRANT EXECUTE ON PROCEDURE rolebyte.local_company_follow(jsonb, jsonb) TO roleby
 -- the companies in line. Input {actor, products: [{key, displayName, gives: [{service,
 -- feature}], needs: [product keys], accounts: [{subjectKey, displayName, roles:
 -- [{service, group, level}]}]}]}. The deployment runs it as the location's owner: it is
--- granted to nobody, and the register's own role is refused it.
+-- granted to nobody, and the register's own role is refused it. It is the way to remove a
+-- product; a service's declaration (`declared_products_apply`) adds and changes products
+-- and its own account in them, and never removes one.
 --
 -- The whole list is checked before anything is written; a refusal is
 -- `membership:invalid` and its message names the position of the product (counting from
@@ -2120,3 +2143,666 @@ $$;
 
 REVOKE ALL ON PROCEDURE rolebyte.products_register(jsonb, jsonb) FROM PUBLIC;
 REVOKE EXECUTE ON PROCEDURE rolebyte.products_register(jsonb, jsonb) FROM rolebyte_public;
+
+-- declared_products_apply — write the catalog of products from a service's own
+-- declaration. Input: the caller's subject (`p_actor`, svc:<client id>), the document's
+-- `products` list ([{key, displayName, gives: [{service, feature}], needs: [product keys]}])
+-- and `accounts` list ([{product, displayName, roles: [{service, group, level}]}], each the
+-- caller's own account in one product), and three lists of what the caller may do:
+-- the product keys it may declare, the service keys it may put into a product it declares,
+-- and the product keys it may attach itself to. Only `service_declare` calls it, in its own
+-- transaction and after the document's services are written; it is granted to nobody.
+--
+-- The checks come in this order of kinds: shapes and limits of the whole document, then
+-- what the caller may do, then (under the deployment's lock, waited for at most five
+-- seconds, a wait that stays in force to the end of the transaction, so that waiting for a
+-- company's lock is bounded too) the checks that read the register's tables. Every refusal
+-- is raised, so that nothing of the document stands, services included. A shape or a limit
+-- is `membership:config_bad_document`, its message naming the position of the entry counted
+-- from one and never repeating a key that is not well formed. A right missing is
+-- `membership:forbidden`; taking a service out of a registered product needs the right to
+-- give that service, as putting one in does, and its message starts with `the caller may not
+-- give service <key>`. An assistant's account is refused for a document that carries a
+-- product or an account. A feature no permission of the service carries, needs that form
+-- a circle, an account level a service account may not hold and an account that may not be
+-- attached are `membership:invalid`, as the catalog's own statement refuses them; a change
+-- that would leave a company holding a product without one it needs is
+-- `membership:conflict` ('<a> needs <b>'). A document holds at most 20 products and 20
+-- accounts, a product at most 50 gives and 20 needs, an account at most 50 levels.
+--
+-- Something that is not there yet is not a refusal: a product that needs a product that is
+-- neither registered nor accepted earlier in this document (reason `product`), a product
+-- that gives a service that is not registered (`service`), an account whose product is
+-- neither registered nor accepted (`product`) and an account holding a level nobody
+-- defined (`level`) are answered `waiting` with the reason, nothing of that entry is
+-- written and the rest of the document stands. The products of a document are taken in an
+-- order that lets a product needing another of the same document be accepted in one call.
+--
+-- A product entry is the whole statement of that product: its name, what it gives and what
+-- it needs are made equal to the entry, its accounts are left alone. An account entry is
+-- the caller's own row in the product and leaves every other account alone. Nothing is
+-- removed because a document does not name it, and nothing is ticked for any company by
+-- this function. A product added or changed (an account of it changing counts) gets one
+-- `productRegistered` line. What that does to companies is narrow. A change of a
+-- product's name or needs touches no company. A change of what a product gives touches
+-- only the companies that have that product ticked: each pair it gives now and gave not
+-- before is given there, and each pair it gave before and gives no more is revoked there
+-- unless another product ticked for that company gives it; nothing else of the company
+-- changes. A change of the caller's own account in a product brings only the caller's own
+-- membership in line, and only in the companies that have that product ticked: it is
+-- active and holds the levels its accounts in the products ticked there list; no other
+-- account is touched. A second identical call changes nothing and writes no line.
+--
+-- Answers {products: [{key, status[, reason]}], accounts: [{key, status[, reason]}]} in
+-- the order of the document; `key` of an account line is its product; status is `added`,
+-- `unchanged`, `changed` or `waiting`.
+CREATE OR REPLACE FUNCTION rolebyte.declared_products_apply(
+    p_actor text, p_products jsonb, p_accounts jsonb,
+    p_may_product text[], p_may_give text[], p_may_account text[])
+RETURNS jsonb
+LANGUAGE plpgsql
+VOLATILE
+SET search_path = rolebyte, util, pg_temp
+AS $$
+DECLARE
+    -- A name that is a product key or a service key: one lower-case word.
+    c_word       constant text := '^[a-z][a-z0-9-]{0,63}$';
+    v_products   jsonb := COALESCE(p_products, '[]'::jsonb);
+    v_accounts   jsonb := COALESCE(p_accounts, '[]'::jsonb);
+    v_entry      jsonb;
+    v_give       jsonb;
+    v_role       jsonb;
+    v_roles      jsonb;
+    v_gives      jsonb;
+    v_needs      jsonb;
+    v_pos        integer;
+    v_key        text;
+    v_display    text;
+    v_service    text;
+    v_feature    text;
+    v_member     text;
+    v_keys       text[] := '{}'::text[];
+    v_acct_prods text[] := '{}'::text[];
+    v_seen       jsonb[];
+    v_norm       jsonb := '[]'::jsonb;
+    v_nacc       jsonb := '[]'::jsonb;
+    v_ord        text[] := '{}'::text[];
+    v_rest       text[];
+    v_next       text[];
+    v_accepted   text[] := '{}'::text[];
+    v_chg        text[] := '{}'::text[];
+    v_pst        jsonb := '{}'::jsonb;
+    v_ast        jsonb := '[]'::jsonb;
+    v_status     text;
+    v_reason     text;
+    v_old        jsonb;
+    v_old_name   text;
+    v_old_roles  jsonb;
+    v_edges      jsonb;
+    v_need       text;
+    v_gchg       text[] := '{}'::text[];
+    v_achg       text[] := '{}'::text[];
+    v_olds       jsonb := '{}'::jsonb;
+    v_oldp       jsonb;
+    v_tenant     text;
+    v_row        record;
+    v_plist      jsonb := '[]'::jsonb;
+BEGIN
+    IF jsonb_typeof(v_products) IS DISTINCT FROM 'array' OR jsonb_typeof(v_accounts) IS DISTINCT FROM 'array' THEN
+        RAISE EXCEPTION '%', util.result_error('membership:config_bad_document', 'products and accounts are lists')
+            USING errcode = 'P0001';
+    END IF;
+    IF jsonb_array_length(v_products) = 0 AND jsonb_array_length(v_accounts) = 0 THEN
+        RETURN jsonb_build_object('products', '[]'::jsonb, 'accounts', '[]'::jsonb);
+    END IF;
+
+    -- 1. Shapes and limits. Nothing here reads a table.
+    IF jsonb_array_length(v_products) > 20 THEN
+        RAISE EXCEPTION '%', util.result_error('membership:config_bad_document', 'a document declares at most 20 products')
+            USING errcode = 'P0001';
+    END IF;
+    IF jsonb_array_length(v_accounts) > 20 THEN
+        RAISE EXCEPTION '%', util.result_error('membership:config_bad_document', 'a document declares at most 20 accounts')
+            USING errcode = 'P0001';
+    END IF;
+
+    FOR i IN 0 .. jsonb_array_length(v_products) - 1 LOOP
+        v_pos   := i + 1;
+        v_entry := v_products->i;
+        IF jsonb_typeof(v_entry) IS DISTINCT FROM 'object' THEN
+            RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                format('product %s is not an object', v_pos)) USING errcode = 'P0001';
+        END IF;
+        SELECT k INTO v_member FROM jsonb_object_keys(v_entry) k
+         WHERE k NOT IN ('key', 'displayName', 'gives', 'needs') LIMIT 1;
+        IF v_member IS NOT NULL THEN
+            RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                format('product %s carries a member this register does not know: %s', v_pos, left(v_member, 100)))
+                USING errcode = 'P0001';
+        END IF;
+
+        v_key := CASE WHEN jsonb_typeof(v_entry->'key') = 'string' THEN v_entry->>'key' END;
+        IF v_key IS NULL OR v_key !~ c_word THEN
+            RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                format('product %s needs a key of one lower-case word of letters, digits and hyphens, at most 64 characters long', v_pos))
+                USING errcode = 'P0001';
+        END IF;
+        IF v_key = ANY (v_keys) THEN
+            RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                format('product %s is listed twice', v_pos)) USING errcode = 'P0001';
+        END IF;
+        v_keys := array_append(v_keys, v_key);
+
+        v_display := rolebyte.door_name(v_entry->'displayName');
+        IF v_display IS NULL THEN
+            RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                format('product %s needs a displayName of 1 to 200 characters with no control character', v_pos))
+                USING errcode = 'P0001';
+        END IF;
+
+        IF jsonb_typeof(v_entry->'gives') IS DISTINCT FROM 'array' OR jsonb_array_length(v_entry->'gives') = 0 THEN
+            RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                format('product %s needs a list of what it gives', v_pos)) USING errcode = 'P0001';
+        END IF;
+        IF jsonb_array_length(v_entry->'gives') > 50 THEN
+            RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                format('product %s gives at most 50 things', v_pos)) USING errcode = 'P0001';
+        END IF;
+        v_seen  := '{}'::jsonb[];
+        v_gives := '[]'::jsonb;
+        FOR j IN 0 .. jsonb_array_length(v_entry->'gives') - 1 LOOP
+            v_give := (v_entry->'gives')->j;
+            IF jsonb_typeof(v_give) IS DISTINCT FROM 'object' THEN
+                RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                    format('product %s gives something that is not an object', v_pos)) USING errcode = 'P0001';
+            END IF;
+            SELECT k INTO v_member FROM jsonb_object_keys(v_give) k WHERE k NOT IN ('service', 'feature') LIMIT 1;
+            IF v_member IS NOT NULL THEN
+                RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                    format('product %s gives something with a member this register does not know: %s', v_pos, left(v_member, 100)))
+                    USING errcode = 'P0001';
+            END IF;
+            v_service := CASE WHEN jsonb_typeof(v_give->'service') = 'string' THEN v_give->>'service' END;
+            IF v_service IS NULL OR v_service !~ c_word THEN
+                RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                    format('product %s gives a service that is not a lower-case word of letters, digits and hyphens, at most 64 characters long', v_pos))
+                    USING errcode = 'P0001';
+            END IF;
+            IF v_service = 'rolebyte' THEN
+                RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                    format('product %s gives a service that no product may give', v_pos)) USING errcode = 'P0001';
+            END IF;
+            IF v_give->'feature' IS NULL OR jsonb_typeof(v_give->'feature') = 'null' THEN
+                v_feature := '';
+            ELSIF jsonb_typeof(v_give->'feature') = 'string' THEN
+                v_feature := v_give->>'feature';
+            ELSE
+                RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                    format('product %s gives a feature that is not text', v_pos)) USING errcode = 'P0001';
+            END IF;
+            IF v_feature <> '' AND rolebyte.is_permission_feature(v_feature) IS NOT TRUE THEN
+                RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                    format('product %s gives a feature that is not a feature path', v_pos)) USING errcode = 'P0001';
+            END IF;
+            IF jsonb_build_array(v_service, v_feature) = ANY (v_seen) THEN
+                RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                    format('product %s gives the same thing twice', v_pos)) USING errcode = 'P0001';
+            END IF;
+            v_seen  := array_append(v_seen, jsonb_build_array(v_service, v_feature));
+            v_gives := v_gives || jsonb_build_array(jsonb_build_object('service', v_service, 'feature', v_feature));
+        END LOOP;
+        SELECT jsonb_agg(g ORDER BY g->>'service' COLLATE "C", g->>'feature' COLLATE "C") INTO v_gives
+          FROM jsonb_array_elements(v_gives) g;
+
+        IF v_entry->'needs' IS NULL OR jsonb_typeof(v_entry->'needs') = 'null' THEN
+            v_needs := '[]'::jsonb;
+        ELSIF jsonb_typeof(v_entry->'needs') = 'array'
+              AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_entry->'needs') n WHERE jsonb_typeof(n) <> 'string') THEN
+            IF jsonb_array_length(v_entry->'needs') > 20 THEN
+                RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                    format('product %s needs at most 20 products', v_pos)) USING errcode = 'P0001';
+            END IF;
+            IF EXISTS (SELECT 1 FROM jsonb_array_elements_text(v_entry->'needs') n WHERE n !~ c_word) THEN
+                RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                    format('product %s needs a product whose key is not a lower-case word of letters, digits and hyphens, at most 64 characters long', v_pos))
+                    USING errcode = 'P0001';
+            END IF;
+            SELECT COALESCE(jsonb_agg(n ORDER BY n #>> '{}' COLLATE "C"), '[]'::jsonb) INTO v_needs
+              FROM (SELECT DISTINCT n FROM jsonb_array_elements(v_entry->'needs') n) d;
+        ELSE
+            RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                format('product %s needs a list of product keys', v_pos)) USING errcode = 'P0001';
+        END IF;
+        IF v_needs ? v_key THEN
+            RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                format('product %s needs itself', v_pos)) USING errcode = 'P0001';
+        END IF;
+
+        v_norm := v_norm || jsonb_build_array(jsonb_build_object(
+            'pos', v_pos, 'key', v_key, 'displayName', v_display, 'gives', v_gives, 'needs', v_needs));
+    END LOOP;
+
+    FOR i IN 0 .. jsonb_array_length(v_accounts) - 1 LOOP
+        v_pos   := i + 1;
+        v_entry := v_accounts->i;
+        IF jsonb_typeof(v_entry) IS DISTINCT FROM 'object' THEN
+            RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                format('account %s is not an object', v_pos)) USING errcode = 'P0001';
+        END IF;
+        -- An account never names a subject: it is always the caller's.
+        SELECT k INTO v_member FROM jsonb_object_keys(v_entry) k
+         WHERE k NOT IN ('product', 'displayName', 'roles') LIMIT 1;
+        IF v_member IS NOT NULL THEN
+            RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                format('account %s carries a member this register does not know: %s', v_pos, left(v_member, 100)))
+                USING errcode = 'P0001';
+        END IF;
+
+        v_key := CASE WHEN jsonb_typeof(v_entry->'product') = 'string' THEN v_entry->>'product' END;
+        IF v_key IS NULL OR v_key !~ c_word THEN
+            RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                format('account %s needs a product of one lower-case word of letters, digits and hyphens, at most 64 characters long', v_pos))
+                USING errcode = 'P0001';
+        END IF;
+        IF v_key = ANY (v_acct_prods) THEN
+            RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                format('account %s names a product that an earlier account names', v_pos)) USING errcode = 'P0001';
+        END IF;
+        v_acct_prods := array_append(v_acct_prods, v_key);
+
+        v_display := rolebyte.door_name(v_entry->'displayName');
+        IF v_display IS NULL THEN
+            RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                format('account %s needs a displayName of 1 to 200 characters with no control character', v_pos))
+                USING errcode = 'P0001';
+        END IF;
+
+        v_roles := v_entry->'roles';
+        IF jsonb_typeof(v_roles) IS DISTINCT FROM 'array' THEN
+            RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                format('account %s needs its roles as a list', v_pos)) USING errcode = 'P0001';
+        END IF;
+        IF jsonb_array_length(v_roles) > 50 THEN
+            RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                format('account %s holds at most 50 levels', v_pos)) USING errcode = 'P0001';
+        END IF;
+        FOR k IN 0 .. jsonb_array_length(v_roles) - 1 LOOP
+            v_role := v_roles->k;
+            IF jsonb_typeof(v_role) IS DISTINCT FROM 'object' THEN
+                RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                    format('account %s holds a level that is not an object', v_pos)) USING errcode = 'P0001';
+            END IF;
+            SELECT m INTO v_member FROM jsonb_object_keys(v_role) m
+             WHERE m NOT IN ('service', 'group', 'level') LIMIT 1;
+            IF v_member IS NOT NULL THEN
+                RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                    format('account %s holds a level with a member this register does not know: %s', v_pos, left(v_member, 100)))
+                    USING errcode = 'P0001';
+            END IF;
+            IF jsonb_typeof(v_role->'service') IS DISTINCT FROM 'string'
+               OR jsonb_typeof(v_role->'group') IS DISTINCT FROM 'string'
+               OR jsonb_typeof(v_role->'level') IS DISTINCT FROM 'string' THEN
+                RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                    format('account %s holds a level that needs a service, a group and a level as text', v_pos))
+                    USING errcode = 'P0001';
+            END IF;
+        END LOOP;
+        IF (SELECT count(DISTINCT (r->>'service', r->>'group', r->>'level')) FROM jsonb_array_elements(v_roles) r)
+           < jsonb_array_length(v_roles) THEN
+            RAISE EXCEPTION '%', util.result_error('membership:config_bad_document',
+                format('account %s holds the same level twice', v_pos)) USING errcode = 'P0001';
+        END IF;
+
+        v_nacc := v_nacc || jsonb_build_array(jsonb_build_object(
+            'pos', v_pos, 'product', v_key, 'displayName', v_display,
+            'roles', COALESCE((SELECT jsonb_agg(jsonb_build_object('service', s, 'group', g, 'level', l)
+                                                ORDER BY s COLLATE "C", g COLLATE "C", l COLLATE "C")
+                                 FROM (SELECT r->>'service' AS s, r->>'group' AS g, r->>'level' AS l
+                                         FROM jsonb_array_elements(v_roles) r) x), '[]'::jsonb)));
+    END LOOP;
+
+    -- 2. What the caller may do. Only a well-formed key is ever repeated.
+    FOR i IN 0 .. jsonb_array_length(v_norm) - 1 LOOP
+        v_entry := v_norm->i;
+        IF ((v_entry->>'key') = ANY (COALESCE(p_may_product, '{}'::text[]))) IS NOT TRUE THEN
+            RAISE EXCEPTION '%', util.result_error('membership:forbidden',
+                format('the caller may not declare product %s', v_entry->>'key')) USING errcode = 'P0001';
+        END IF;
+        FOR v_give IN SELECT g FROM jsonb_array_elements(v_entry->'gives') g LOOP
+            IF ((v_give->>'service') = ANY (COALESCE(p_may_give, '{}'::text[]))) IS NOT TRUE THEN
+                RAISE EXCEPTION '%', util.result_error('membership:forbidden',
+                    format('the caller may not give service %s', v_give->>'service')) USING errcode = 'P0001';
+            END IF;
+        END LOOP;
+    END LOOP;
+    FOR i IN 0 .. jsonb_array_length(v_nacc) - 1 LOOP
+        v_entry := v_nacc->i;
+        IF ((v_entry->>'product') = ANY (COALESCE(p_may_account, '{}'::text[]))) IS NOT TRUE THEN
+            RAISE EXCEPTION '%', util.result_error('membership:forbidden',
+                format('the caller may not attach itself to product %s', v_entry->>'product')) USING errcode = 'P0001';
+        END IF;
+    END LOOP;
+    -- An assistant is a machine capped by its owner; it declares no product and is never
+    -- a product's account.
+    IF starts_with(p_actor, 'svc:assistant-') AND (jsonb_array_length(v_nacc) > 0 OR jsonb_array_length(v_norm) > 0) THEN
+        RAISE EXCEPTION '%', util.result_error('membership:invalid',
+            CASE WHEN jsonb_array_length(v_nacc) > 0 THEN 'account 1 cannot be the account of an assistant'
+                 ELSE 'an assistant cannot declare a product' END) USING errcode = 'P0001';
+    END IF;
+    IF jsonb_array_length(v_nacc) > 0 THEN
+        IF EXISTS (SELECT 1 FROM rolebyte.user_account u
+                    WHERE u.subject_key = p_actor AND u.setup_until IS NOT NULL) THEN
+            RAISE EXCEPTION '%', util.result_error('membership:invalid',
+                'account 1 is used for setting companies up') USING errcode = 'P0001';
+        END IF;
+    END IF;
+    -- A service account never holds a level of the deployment's own group or an administrator's.
+    FOR i IN 0 .. jsonb_array_length(v_nacc) - 1 LOOP
+        v_entry := v_nacc->i;
+        IF EXISTS (SELECT 1 FROM jsonb_array_elements(v_entry->'roles') r
+                    WHERE r->>'group' = 'deployment'
+                       OR rolebyte.is_administrator_rung(r->>'group', r->>'level')) THEN
+            RAISE EXCEPTION '%', util.result_error('membership:invalid',
+                format('account %s holds a level a service account may not hold', v_entry->>'pos'))
+                USING errcode = 'P0001';
+        END IF;
+    END LOOP;
+
+    -- 3. The checks that read the register's tables, under the deployment's lock. It is
+    -- waited for at most five seconds (the caller is told to try again). The setting stays
+    -- in force to the end of the transaction, so waiting for a company's lock below is
+    -- bounded the same way. The register's registration lock is already held by the
+    -- caller, so the order is always registration lock, then this.
+    PERFORM set_config('lock_timeout', '5s', true);
+    PERFORM pg_advisory_xact_lock(hashtextextended('rolebyte.deployment', 0));
+
+    -- The account check again, now that the lock is held: opening a setup window takes the
+    -- same lock, so no window can have been opened since the first check.
+    IF jsonb_array_length(v_nacc) > 0 AND EXISTS (SELECT 1 FROM rolebyte.user_account u
+                                                   WHERE u.subject_key = p_actor AND u.setup_until IS NOT NULL) THEN
+        RAISE EXCEPTION '%', util.result_error('membership:invalid',
+            'account 1 is used for setting companies up') USING errcode = 'P0001';
+    END IF;
+
+    -- The products of the document in an order that puts a product after every product of
+    -- the document it needs. Needs that cannot be put in order form a circle.
+    v_rest := v_keys;
+    WHILE COALESCE(array_length(v_rest, 1), 0) > 0 LOOP
+        SELECT COALESCE(array_agg(e->>'key' ORDER BY e->>'key' COLLATE "C"), '{}'::text[]) INTO v_next
+          FROM jsonb_array_elements(v_norm) e
+         WHERE (e->>'key') = ANY (v_rest)
+           AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(e->'needs') n WHERE n = ANY (v_rest));
+        IF COALESCE(array_length(v_next, 1), 0) = 0 THEN
+            RAISE EXCEPTION '%', util.result_error('membership:invalid', 'the needs of the products form a circle')
+                USING errcode = 'P0001';
+        END IF;
+        v_ord  := v_ord || v_next;
+        v_rest := ARRAY(SELECT k FROM unnest(v_rest) k WHERE k <> ALL (v_next));
+    END LOOP;
+
+    -- Each product: refused for a feature no permission of a registered service carries,
+    -- accepted, or waiting.
+    FOREACH v_key IN ARRAY v_ord LOOP
+        SELECT e INTO v_entry FROM jsonb_array_elements(v_norm) e WHERE e->>'key' = v_key;
+        FOR v_give IN SELECT g FROM jsonb_array_elements(v_entry->'gives') g LOOP
+            v_service := v_give->>'service';
+            v_feature := v_give->>'feature';
+            IF v_feature <> ''
+               AND EXISTS (SELECT 1 FROM rolebyte.service s WHERE s.key = v_service)
+               AND NOT EXISTS (SELECT 1 FROM rolebyte.service_permission sp
+                                WHERE sp.service_key = v_service
+                                  AND (sp.feature_key = v_feature OR starts_with(sp.feature_key, v_feature || '/'))) THEN
+                RAISE EXCEPTION '%', util.result_error('membership:invalid',
+                    format('product %s gives a feature no permission of the service carries', v_entry->>'pos'))
+                    USING errcode = 'P0001';
+            END IF;
+        END LOOP;
+
+        v_reason := NULL;
+        IF EXISTS (SELECT 1 FROM jsonb_array_elements_text(v_entry->'needs') n
+                    WHERE n <> ALL (v_accepted)
+                      AND NOT EXISTS (SELECT 1 FROM rolebyte.product p WHERE p.key = n)) THEN
+            v_reason := 'product';
+        ELSIF EXISTS (SELECT 1 FROM jsonb_array_elements(v_entry->'gives') g
+                       WHERE NOT EXISTS (SELECT 1 FROM rolebyte.service s WHERE s.key = g->>'service')) THEN
+            v_reason := 'service';
+        END IF;
+
+        IF v_reason IS NOT NULL THEN
+            v_pst := v_pst || jsonb_build_object(v_key, jsonb_build_object('status', 'waiting', 'reason', v_reason));
+            CONTINUE;
+        END IF;
+
+        v_accepted := array_append(v_accepted, v_key);
+        v_old := rolebyte.door_product_json(v_key);
+        -- Taking a service out of a registered product needs the same right as putting
+        -- it in: every registered service the entry no longer gives must be one the
+        -- caller may give.
+        IF v_old IS NOT NULL THEN
+            FOR v_service IN
+                SELECT DISTINCT pe.service_key
+                  FROM rolebyte.product_entitlement pe
+                 WHERE pe.product_key = v_key
+                   AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_entry->'gives') g
+                                    WHERE g->>'service' = pe.service_key)
+                 ORDER BY 1
+            LOOP
+                IF (v_service = ANY (COALESCE(p_may_give, '{}'::text[]))) IS NOT TRUE THEN
+                    RAISE EXCEPTION '%', util.result_error('membership:forbidden',
+                        format('the caller may not give service %s, which the product gives now', v_service))
+                        USING errcode = 'P0001';
+                END IF;
+            END LOOP;
+        END IF;
+        IF v_old IS NULL THEN
+            v_status := 'added';
+        ELSIF (v_old - 'accounts') IS DISTINCT FROM jsonb_build_object(
+                'key', v_key, 'displayName', v_entry->>'displayName',
+                'gives', v_entry->'gives', 'needs', v_entry->'needs') THEN
+            v_status := 'changed';
+        ELSE
+            v_status := 'unchanged';
+        END IF;
+        IF v_status <> 'unchanged' THEN
+            v_chg := array_append(v_chg, v_key);
+        END IF;
+        -- What a registered product gave before this call, kept only when what it gives
+        -- changes: the companies that have it follow that difference and nothing else.
+        IF v_status = 'changed' THEN
+            SELECT COALESCE(jsonb_agg(jsonb_build_object('s', pe.service_key, 'f', pe.feature_key)
+                                      ORDER BY pe.service_key COLLATE "C", pe.feature_key COLLATE "C"), '[]'::jsonb)
+              INTO v_oldp
+              FROM rolebyte.product_entitlement pe
+             WHERE pe.product_key = v_key;
+            IF EXISTS (SELECT 1 FROM jsonb_array_elements(v_entry->'gives') g
+                        WHERE NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_oldp) o
+                                           WHERE o->>'s' = g->>'service' AND o->>'f' = g->>'feature'))
+               OR EXISTS (SELECT 1 FROM jsonb_array_elements(v_oldp) o
+                           WHERE NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_entry->'gives') g
+                                              WHERE o->>'s' = g->>'service' AND o->>'f' = g->>'feature')) THEN
+                v_gchg := array_append(v_gchg, v_key);
+                v_olds := v_olds || jsonb_build_object(v_key, v_oldp);
+            END IF;
+        END IF;
+        v_pst := v_pst || jsonb_build_object(v_key, jsonb_build_object('status', v_status));
+    END LOOP;
+
+    -- The needs of the catalog as it will stand: the needs already registered of every product
+    -- this call does not write, and the needs of the products it does. They form no circle.
+    SELECT COALESCE(jsonb_agg(jsonb_build_array(r.product_key, r.requires_key)), '[]'::jsonb) INTO v_edges
+      FROM rolebyte.product_requirement r
+     WHERE r.product_key <> ALL (v_accepted);
+    FOR i IN 0 .. jsonb_array_length(v_norm) - 1 LOOP
+        v_entry := v_norm->i;
+        IF (v_entry->>'key') = ANY (v_accepted) THEN
+            SELECT v_edges || COALESCE(jsonb_agg(jsonb_build_array(v_entry->>'key', n)), '[]'::jsonb) INTO v_edges
+              FROM jsonb_array_elements_text(v_entry->'needs') n;
+        END IF;
+    END LOOP;
+    SELECT COALESCE(array_agg(DISTINCT x), '{}'::text[]) INTO v_rest
+      FROM (SELECT e->>0 AS x FROM jsonb_array_elements(v_edges) e
+            UNION
+            SELECT e->>1 FROM jsonb_array_elements(v_edges) e) s;
+    WHILE COALESCE(array_length(v_rest, 1), 0) > 0 LOOP
+        SELECT COALESCE(array_agg(k), '{}'::text[]) INTO v_next
+          FROM unnest(v_rest) k
+         WHERE NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_edges) e
+                            WHERE e->>0 = k AND (e->>1) = ANY (v_rest));
+        IF COALESCE(array_length(v_next, 1), 0) = 0 THEN
+            RAISE EXCEPTION '%', util.result_error('membership:invalid', 'the needs of the products form a circle')
+                USING errcode = 'P0001';
+        END IF;
+        v_rest := ARRAY(SELECT k FROM unnest(v_rest) k WHERE k <> ALL (v_next));
+    END LOOP;
+
+    -- No product may need one that a company having it has not ticked.
+    FOR i IN 0 .. jsonb_array_length(v_norm) - 1 LOOP
+        v_entry := v_norm->i;
+        CONTINUE WHEN (v_entry->>'key') <> ALL (v_accepted);
+        FOR v_need IN SELECT n FROM jsonb_array_elements_text(v_entry->'needs') n ORDER BY n COLLATE "C" LOOP
+            IF EXISTS (SELECT 1 FROM rolebyte.tenant_product tp
+                        WHERE tp.product_key = v_entry->>'key' AND tp.state = 'ticked'
+                          AND NOT rolebyte.door_ticked(tp.tenant_id, v_need)) THEN
+                RAISE EXCEPTION '%', util.result_error('membership:conflict', (v_entry->>'key') || ' needs ' || v_need)
+                    USING errcode = 'P0001';
+            END IF;
+        END LOOP;
+    END LOOP;
+
+    -- Each account: waiting, or accepted as added, changed or unchanged.
+    FOR i IN 0 .. jsonb_array_length(v_nacc) - 1 LOOP
+        v_entry := v_nacc->i;
+        v_key := v_entry->>'product';
+        v_reason := NULL;
+        IF v_key <> ALL (v_accepted) AND NOT EXISTS (SELECT 1 FROM rolebyte.product p WHERE p.key = v_key) THEN
+            v_reason := 'product';
+        ELSIF EXISTS (SELECT 1 FROM jsonb_array_elements(v_entry->'roles') r
+                       WHERE NOT EXISTS (SELECT 1 FROM rolebyte.role_definition rd
+                                          WHERE rd.service_key = r->>'service'
+                                            AND rd.role_group = r->>'group'
+                                            AND rd.role_level = r->>'level')) THEN
+            v_reason := 'level';
+        END IF;
+        IF v_reason IS NOT NULL THEN
+            v_ast := v_ast || jsonb_build_array(jsonb_build_object('key', v_key, 'status', 'waiting', 'reason', v_reason));
+            v_nacc := jsonb_set(v_nacc, ARRAY[i::text, 'status'], '"waiting"'::jsonb);
+            CONTINUE;
+        END IF;
+
+        v_old_name := NULL;
+        v_old_roles := NULL;
+        SELECT pa.display_name, pa.roles INTO v_old_name, v_old_roles
+          FROM rolebyte.product_account pa WHERE pa.product_key = v_key AND pa.subject_key = p_actor;
+        IF NOT FOUND THEN
+            v_status := 'added';
+        ELSIF v_old_name IS DISTINCT FROM (v_entry->>'displayName') OR v_old_roles IS DISTINCT FROM (v_entry->'roles') THEN
+            v_status := 'changed';
+        ELSE
+            v_status := 'unchanged';
+        END IF;
+        IF v_status <> 'unchanged' THEN
+            v_achg := array_append(v_achg, v_key);
+            IF v_key <> ALL (v_chg) THEN
+                v_chg := array_append(v_chg, v_key);
+            END IF;
+        END IF;
+        v_ast := v_ast || jsonb_build_array(jsonb_build_object('key', v_key, 'status', v_status));
+        v_nacc := jsonb_set(v_nacc, ARRAY[i::text, 'status'], to_jsonb(v_status));
+    END LOOP;
+
+    -- The writes: a needed product first, so its row is there for the row that needs it.
+    FOREACH v_key IN ARRAY v_ord LOOP
+        CONTINUE WHEN v_key <> ALL (v_accepted) OR v_pst->v_key->>'status' = 'unchanged';
+        SELECT e INTO v_entry FROM jsonb_array_elements(v_norm) e WHERE e->>'key' = v_key;
+        INSERT INTO rolebyte.product AS p (key, display_name, registered_by)
+        VALUES (v_key, v_entry->>'displayName', p_actor)
+        ON CONFLICT (key) DO UPDATE
+            SET display_name = EXCLUDED.display_name, registered_by = EXCLUDED.registered_by,
+                registered_at = now();
+        DELETE FROM rolebyte.product_entitlement WHERE product_key = v_key;
+        INSERT INTO rolebyte.product_entitlement (product_key, service_key, feature_key)
+        SELECT v_key, g->>'service', g->>'feature' FROM jsonb_array_elements(v_entry->'gives') g;
+        DELETE FROM rolebyte.product_requirement WHERE product_key = v_key;
+        INSERT INTO rolebyte.product_requirement (product_key, requires_key)
+        SELECT v_key, n FROM jsonb_array_elements_text(v_entry->'needs') n;
+    END LOOP;
+    FOR i IN 0 .. jsonb_array_length(v_nacc) - 1 LOOP
+        v_entry := v_nacc->i;
+        CONTINUE WHEN v_entry->>'status' IS NULL OR v_entry->>'status' IN ('waiting', 'unchanged');
+        INSERT INTO rolebyte.product_account AS pa (product_key, subject_key, display_name, roles)
+        VALUES (v_entry->>'product', p_actor, v_entry->>'displayName', v_entry->'roles')
+        ON CONFLICT (product_key, subject_key) DO UPDATE
+            SET display_name = EXCLUDED.display_name, roles = EXCLUDED.roles;
+    END LOOP;
+    FOREACH v_key IN ARRAY v_chg LOOP
+        INSERT INTO rolebyte.event (id, actor, tenant_id, user_id, kind, payload)
+        VALUES (util.generate_ulid(), p_actor, NULL, NULL, 'productRegistered',
+                jsonb_build_object('product', v_key));
+    END LOOP;
+
+    -- A product whose gives changed: in each company that has that product ticked, the
+    -- pairs it gives now and did not give before are given, and the pairs it gave before
+    -- and gives no more are revoked unless another product ticked for the company gives
+    -- them. Nothing else of the company is touched. Nothing is ticked here.
+    FOREACH v_key IN ARRAY v_gchg LOOP
+        v_oldp := v_olds->v_key;
+        FOR v_tenant IN
+            SELECT t.id
+              FROM rolebyte.tenant t
+              JOIN rolebyte.tenant_product tp ON tp.tenant_id = t.id
+             WHERE tp.product_key = v_key AND tp.state = 'ticked'
+             ORDER BY t.created_at, t.id
+        LOOP
+            FOR v_row IN
+                SELECT pe.service_key, pe.feature_key
+                  FROM rolebyte.product_entitlement pe
+                 WHERE pe.product_key = v_key
+                   AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_oldp) o
+                                    WHERE o->>'s' = pe.service_key AND o->>'f' = pe.feature_key)
+                 ORDER BY pe.service_key COLLATE "C", pe.feature_key COLLATE "C"
+            LOOP
+                PERFORM rolebyte.door_entitle(p_actor, v_tenant, v_row.service_key, v_row.feature_key);
+            END LOOP;
+            FOR v_row IN
+                SELECT o->>'s' AS service_key, o->>'f' AS feature_key
+                  FROM jsonb_array_elements(v_oldp) o
+                 WHERE NOT EXISTS (SELECT 1 FROM rolebyte.product_entitlement pe
+                                    WHERE pe.product_key = v_key
+                                      AND pe.service_key = o->>'s' AND pe.feature_key = o->>'f')
+                   AND NOT EXISTS (SELECT 1 FROM rolebyte.tenant_product tp
+                                    JOIN rolebyte.product_entitlement pe ON pe.product_key = tp.product_key
+                                   WHERE tp.tenant_id = v_tenant AND tp.state = 'ticked'
+                                     AND tp.product_key <> v_key
+                                     AND pe.service_key = o->>'s' AND pe.feature_key = o->>'f')
+                 ORDER BY o->>'s' COLLATE "C", o->>'f' COLLATE "C"
+            LOOP
+                PERFORM rolebyte.door_revoke_row(p_actor, v_tenant, v_row.service_key, v_row.feature_key);
+            END LOOP;
+        END LOOP;
+    END LOOP;
+
+    -- The caller's own account added or changed in a product: in each company that has
+    -- one of those products ticked, only the caller's own membership is brought in line.
+    IF COALESCE(array_length(v_achg, 1), 0) > 0 THEN
+        FOR v_tenant IN
+            SELECT t.id
+              FROM rolebyte.tenant t
+             WHERE EXISTS (SELECT 1 FROM rolebyte.tenant_product tp
+                            WHERE tp.tenant_id = t.id AND tp.state = 'ticked'
+                              AND tp.product_key = ANY (v_achg))
+             ORDER BY t.created_at, t.id
+        LOOP
+            PERFORM rolebyte.product_accounts_follow(p_actor, v_tenant, '{}'::text[], ARRAY[p_actor]);
+        END LOOP;
+    END IF;
+
+    -- The answer, in the order of the document.
+    FOR i IN 0 .. jsonb_array_length(v_norm) - 1 LOOP
+        v_key := v_norm->i->>'key';
+        v_plist := v_plist || jsonb_build_array(jsonb_build_object('key', v_key) || (v_pst->v_key));
+    END LOOP;
+    RETURN jsonb_build_object('products', v_plist, 'accounts', v_ast);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION rolebyte.declared_products_apply(text, jsonb, jsonb, text[], text[], text[]) FROM PUBLIC;

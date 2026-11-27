@@ -167,9 +167,10 @@ REVOKE EXECUTE ON PROCEDURE rolebyte.service_register(jsonb, jsonb) FROM rolebyt
 
 -- role_define — one (group, level) role of a service, as data (idempotent
 -- upsert), defined by whoever runs the deployment. Emits `roleDefined` only when the row is new.
--- The groups `deployment`, `declare` and `declare-group` are the register's own
--- and are refused for every service (`membership:invalid`): they are not levels
--- anything may define.
+-- The groups `deployment`, `declare`, `declare-group`, `declare-product`,
+-- `declare-give` and `declare-account` are the register's own and are refused
+-- for every service (`membership:invalid`): they are not levels anything may
+-- define.
 CREATE OR REPLACE PROCEDURE rolebyte.role_define(IN pi_data jsonb, INOUT po_data jsonb)
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -216,8 +217,8 @@ BEGIN
         po_data := util.result_error('membership:invalid', 'the group deployment is the register''s own and is not a level anything may define');
         RETURN;
     END IF;
-    -- The two groups the declaration acts are named after are reserved too.
-    IF v_group IN ('declare', 'declare-group') THEN
+    -- The groups the declaration acts are named after are reserved too.
+    IF v_group IN ('declare', 'declare-group', 'declare-product', 'declare-give', 'declare-account') THEN
         po_data := util.result_error('membership:invalid',
             format('the group %s is reserved and is not a level anything may define', v_group));
         RETURN;
@@ -4102,10 +4103,26 @@ REVOKE ALL ON PROCEDURE rolebyte.permissions_register(jsonb, jsonb) FROM PUBLIC;
 -- defined only in a group the caller may use under its key: the group named
 -- like the key, a group the caller lists in the optional `groups` of the call,
 -- a group the key already holds a level of, or `membership` under `rolebyte`;
--- the groups `declare` and `declare-group` are reserved. One service key may
+-- the groups `declare`, `declare-group`, `declare-product`, `declare-give` and
+-- `declare-account` are reserved. One service key may
 -- come to hold at most 1000 permissions and 100 levels, retired permissions
 -- counted; a document that adds nothing new is not refused for a total the
 -- deployment's own registration has already passed.
+--
+-- The section may also carry `products` and `accounts` beside `services`
+-- (at least one of the three, each a list; `services` may be absent): the
+-- products the caller sells and the caller's own account in them, written
+-- after the services of the same document by rolebyte.declared_products_apply,
+-- in the same transaction, so one refused product or account leaves nothing of
+-- the document standing. The call carries three more optional lists of strings
+-- (absent or null is an empty list): `mayProduct`, the product keys the caller
+-- may declare; `mayGive`, the service keys it may put into a product it
+-- declares besides those in `allowed`; and `mayAccount`, the product keys it
+-- may attach itself to. Their checks and what is written are described there.
+-- The registration lock above is always taken before the deployment's lock
+-- that function takes, and nothing takes them the other way round. The answer
+-- then also carries `products` and `accounts`, one line each; a document with
+-- neither is answered as before.
 --
 -- This is deliberately granted to the register's own role: it is the one
 -- registration a service's own request may reach. Every other act that writes
@@ -4138,6 +4155,13 @@ DECLARE
     v_seen    jsonb := '{}'::jsonb;
     v_dup_a   text;
     v_dup_b   text;
+    v_products    jsonb;
+    v_accounts    jsonb;
+    v_may         text;
+    v_may_product text[];
+    v_may_give    text[];
+    v_may_account text[];
+    v_apply       jsonb;
     -- A name that is a service key, a group or a level: one lower-case word.
     c_word    constant text := '^[a-z][a-z0-9-]{0,63}$';
 BEGIN
@@ -4157,19 +4181,47 @@ BEGIN
         po_data := util.result_error('membership:invalid', 'groups is a list of group names');
         RETURN;
     END IF;
+    -- What the caller may do with products: each is optional, a list of strings.
+    FOREACH v_may IN ARRAY ARRAY['mayProduct', 'mayGive', 'mayAccount'] LOOP
+        IF pi_data->v_may IS NOT NULL AND jsonb_typeof(pi_data->v_may) <> 'null'
+           AND (jsonb_typeof(pi_data->v_may) <> 'array'
+                OR EXISTS (SELECT 1 FROM jsonb_array_elements(pi_data->v_may) g WHERE jsonb_typeof(g) IS DISTINCT FROM 'string')) THEN
+            po_data := util.result_error('membership:invalid', v_may || ' is a list of keys');
+            RETURN;
+        END IF;
+    END LOOP;
+    v_may_product := ARRAY(SELECT jsonb_array_elements_text(CASE WHEN jsonb_typeof(pi_data->'mayProduct') = 'array'
+                                                                  THEN pi_data->'mayProduct' ELSE '[]'::jsonb END));
+    v_may_give    := ARRAY(SELECT jsonb_array_elements_text(CASE WHEN jsonb_typeof(pi_data->'mayGive') = 'array'
+                                                                  THEN pi_data->'mayGive' ELSE '[]'::jsonb END))
+                     || ARRAY(SELECT jsonb_array_elements_text(v_allowed));
+    v_may_account := ARRAY(SELECT jsonb_array_elements_text(CASE WHEN jsonb_typeof(pi_data->'mayAccount') = 'array'
+                                                                  THEN pi_data->'mayAccount' ELSE '[]'::jsonb END));
+
+    -- The section carries at least one of services, products and accounts, each a list.
     IF jsonb_typeof(v_section) IS DISTINCT FROM 'object'
-       OR jsonb_typeof(v_section->'services') IS DISTINCT FROM 'array' THEN
-        po_data := util.result_error('membership:config_bad_document', 'the section is an object carrying a services list');
+       OR (v_section ? 'services' AND jsonb_typeof(v_section->'services') IS DISTINCT FROM 'array')
+       OR (v_section ? 'products' AND jsonb_typeof(v_section->'products') IS DISTINCT FROM 'array')
+       OR (v_section ? 'accounts' AND jsonb_typeof(v_section->'accounts') IS DISTINCT FROM 'array')
+       OR NOT (v_section ? 'services' OR v_section ? 'products' OR v_section ? 'accounts') THEN
+        po_data := util.result_error('membership:config_bad_document',
+            'the section is an object carrying a services, a products or an accounts list');
         RETURN;
     END IF;
 
     -- Strict reading: only the members this register knows.
-    SELECT k INTO v_member FROM jsonb_object_keys(v_section) k WHERE k <> 'services' LIMIT 1;
+    SELECT k INTO v_member FROM jsonb_object_keys(v_section) k
+     WHERE k NOT IN ('services', 'products', 'accounts') LIMIT 1;
     IF v_member IS NOT NULL THEN
         po_data := util.result_error('membership:config_bad_document',
             format('the document carries a member this register does not know: %s', left(v_member, 100)));
         RETURN;
     END IF;
+
+    -- A document with no services list declares none.
+    v_section  := v_section || jsonb_build_object('services', COALESCE(v_section->'services', '[]'::jsonb));
+    v_products := COALESCE(v_section->'products', '[]'::jsonb);
+    v_accounts := COALESCE(v_section->'accounts', '[]'::jsonb);
 
     -- What one call may cost: at most 50 services and 256 KiB of document.
     IF jsonb_array_length(v_section->'services') > 50 THEN
@@ -4380,7 +4432,7 @@ BEGIN
                 RETURN;
             END IF;
             -- The groups the declaration acts are named after are reserved.
-            IF v_group IN ('declare', 'declare-group') THEN
+            IF v_group IN ('declare', 'declare-group', 'declare-product', 'declare-give', 'declare-account') THEN
                 po_data := util.result_error('membership:config_key_conflict',
                     format('service %s may not declare group %s: the group is reserved', v_key, v_group));
                 RETURN;
@@ -4470,6 +4522,14 @@ BEGIN
     SELECT DISTINCT trim(s->>'key'), v_actor, clock_timestamp(), clock_timestamp()
       FROM jsonb_array_elements(v_section->'services') s
     ON CONFLICT (service_key, declared_by) DO UPDATE SET last_declared_at = EXCLUDED.last_declared_at;
+
+    -- The products and the caller's own accounts, after the services of the same
+    -- document, in this transaction: a refusal raises and nothing of the document stands.
+    IF jsonb_array_length(v_products) > 0 OR jsonb_array_length(v_accounts) > 0 THEN
+        v_apply := rolebyte.declared_products_apply(v_actor, v_products, v_accounts,
+                                                    v_may_product, v_may_give, v_may_account);
+        v_report := v_report || jsonb_build_object('products', v_apply->'products', 'accounts', v_apply->'accounts');
+    END IF;
 
     po_data := util.result_success(v_report);
 EXCEPTION
