@@ -644,12 +644,20 @@ BEGIN
         END LOOP;
 
         -- What `user_revoke` does for a removed member besides the status.
-        UPDATE rolebyte.user_account SET status = 'revoked', note = '' WHERE id = v_user.id;
+        UPDATE rolebyte.user_account
+           SET status = 'revoked', note = '',
+               contact_position = '', contact_phone = '', contact_email = ''
+         WHERE id = v_user.id;
         INSERT INTO rolebyte.event (id, actor, tenant_id, user_id, kind, payload)
         VALUES (util.generate_ulid(), p_actor, p_tenant, v_user.id, 'userRevoked', '{}'::jsonb);
         IF v_user.note <> '' THEN
             INSERT INTO rolebyte.event (id, actor, tenant_id, user_id, kind, payload)
             VALUES (util.generate_ulid(), p_actor, p_tenant, v_user.id, 'noteChanged',
+                    jsonb_build_object('cleared', true, 'revoked', true));
+        END IF;
+        IF v_user.contact_position <> '' OR v_user.contact_phone <> '' OR v_user.contact_email <> '' THEN
+            INSERT INTO rolebyte.event (id, actor, tenant_id, user_id, kind, payload)
+            VALUES (util.generate_ulid(), p_actor, p_tenant, v_user.id, 'contactsChanged',
                     jsonb_build_object('cleared', true, 'revoked', true));
         END IF;
         v_seat := NULL;

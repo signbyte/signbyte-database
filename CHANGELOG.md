@@ -4,6 +4,20 @@ Notable changes to the signbyte database — the schema set and the migration im
 newest first, per release. Written for whoever applies the image to a database or
 integrates against the procedures.
 
+## v0.9.0
+
+### Added — rolebyte: a member's work contacts
+
+Migration `rolebyte/V30` adds three columns to `rolebyte.user_account`: `contact_position`, `contact_phone` and
+`contact_email`, each `text NOT NULL DEFAULT ''`, at most 100 characters, with no control, direction-changing or
+zero-width character; a phone holds digits and spaces with at most one leading `+`, an e-mail one `@` with a dot after
+it. New procedures: `user_contacts_set` (a company's administrator sets a member's contacts), `self_contacts_get` and
+`self_contacts_set` (a person's own contacts in one company) and `member_contacts_get` (read by a service). The
+administrators' `access_list` serves `contacts`; `user_list` is unchanged and carries none. A change is recorded in the
+history as `contactsChanged`, with whether the contacts were cleared and never their values. Revoking a member clears
+all three. **Apply order:** apply before the release of the service that serves the contacts routes; an older service
+never reads the columns and is not affected.
+
 ## v0.8.0
 
 ### Removed — rolebyte: the procedures `bootstrap_state` and `own_rung_register` are dropped

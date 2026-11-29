@@ -1583,6 +1583,7 @@ DECLARE
     v_refusal jsonb;
     v_left    text;
     v_note    text;
+    v_had_contacts boolean;
 BEGIN
     v_actor   := NULLIF(trim(pi_data->>'actor'), '');
     v_tenant  := NULLIF(trim(pi_data->>'tenantId'), '');
@@ -1632,12 +1633,15 @@ BEGIN
     END IF;
 
     UPDATE rolebyte.user_account u
-       SET status = 'revoked', note = ''
-      FROM (SELECT id, note FROM rolebyte.user_account
+       SET status = 'revoked', note = '',
+           contact_position = '', contact_phone = '', contact_email = ''
+      FROM (SELECT id, note,
+                   (contact_position <> '' OR contact_phone <> '' OR contact_email <> '') AS had_contacts
+              FROM rolebyte.user_account
              WHERE id = v_user_id AND tenant_id = v_tenant AND status <> 'revoked'
                FOR UPDATE) old
      WHERE u.id = old.id
-    RETURNING old.note INTO v_note;
+    RETURNING old.note, old.had_contacts INTO v_note, v_had_contacts;
 
     IF NOT FOUND THEN
         po_data := util.result_error('membership:not_found', 'user does not exist');
@@ -1652,6 +1656,12 @@ BEGIN
     IF v_note <> '' THEN
         INSERT INTO rolebyte.event (id, actor, tenant_id, user_id, kind, payload)
         VALUES (util.generate_ulid(), v_actor, v_tenant, v_user_id, 'noteChanged',
+                jsonb_build_object('cleared', true, 'revoked', true));
+    END IF;
+    -- Their contacts go with their access, the same way, and the line never says what they were.
+    IF v_had_contacts THEN
+        INSERT INTO rolebyte.event (id, actor, tenant_id, user_id, kind, payload)
+        VALUES (util.generate_ulid(), v_actor, v_tenant, v_user_id, 'contactsChanged',
                 jsonb_build_object('cleared', true, 'revoked', true));
     END IF;
 
@@ -2030,11 +2040,15 @@ BEGIN
                'userType',      m.user_type,
                'chartUserType', m.chart_user_type,
                'lastSignedInOn', to_jsonb(m.last_signed_in_on),
-               'note',          m.note
+               'note',          m.note,
+               'contacts',      jsonb_build_object('position', m.contact_position,
+                                                   'phone',    m.contact_phone,
+                                                   'email',    m.contact_email)
            ) ORDER BY lower(m.display_name), m.id), '[]'::jsonb)
       INTO v_items
       FROM (
           SELECT u.id, u.subject_key, u.display_name, u.status, u.last_signed_in_on, u.note,
+                 u.contact_position, u.contact_phone, u.contact_email,
                  CASE WHEN u.subject_key LIKE 'svc:%' THEN 'service' ELSE 'person' END AS kind,
                  (SELECT jsonb_build_object('id', t.id, 'name', t.name, 'labels', t.labels)
                     FROM rolebyte.user_type t
@@ -2176,6 +2190,296 @@ $$;
 
 REVOKE ALL ON PROCEDURE rolebyte.user_note_set(jsonb, jsonb) FROM PUBLIC;
 GRANT EXECUTE ON PROCEDURE rolebyte.user_note_set(jsonb, jsonb) TO rolebyte_public;
+
+-- contacts_normalise — a member's contacts, as they are kept, or the first refusal.
+-- Takes { position, phone, email }, each text; each is trimmed. In the order position, phone,
+-- email, the first that fails answers { field, reason } and nothing else:
+--   * field  — `position`, `phone` or `email`;
+--   * reason — `too_long` (more than 100 characters) or `invalid` (not text, a control or
+--              direction-changing character, a phone that is not digits and spaces with at most
+--              one leading `+`, an e-mail that is not one `@` with something before it and a dot
+--              after it).
+-- An empty value is valid: it clears the field. A refusal never repeats a value. The answer
+-- carries the key `field` only when it is a refusal.
+CREATE OR REPLACE FUNCTION rolebyte.contacts_normalise(p_contacts jsonb)
+RETURNS jsonb
+LANGUAGE plpgsql
+SET search_path = pg_temp
+AS $$
+DECLARE
+    v_field text;
+    v_val   text;
+    v_out   jsonb := '{}'::jsonb;
+BEGIN
+    IF jsonb_typeof(p_contacts) IS DISTINCT FROM 'object' THEN
+        RETURN jsonb_build_object('field', 'position', 'reason', 'invalid');
+    END IF;
+    FOREACH v_field IN ARRAY ARRAY['position', 'phone', 'email'] LOOP
+        IF jsonb_typeof(p_contacts -> v_field) IS DISTINCT FROM 'string' THEN
+            RETURN jsonb_build_object('field', v_field, 'reason', 'invalid');
+        END IF;
+        v_val := btrim(replace(p_contacts ->> v_field, E'\r\n', E'\n'), E' \t\n\r');
+        IF char_length(v_val) > 100 THEN
+            RETURN jsonb_build_object('field', v_field, 'reason', 'too_long');
+        END IF;
+        IF v_val ~ E'[\\x01-\\x1F\\x7F-\\x9F\\u061C\\u200E\\u200F\\u200B-\\u200D\\u2028-\\u202E\\u2060\\u2066-\\u2069\\uFEFF]' THEN
+            RETURN jsonb_build_object('field', v_field, 'reason', 'invalid');
+        END IF;
+        IF v_field = 'phone' AND v_val <> '' AND v_val !~ '^\+?[0-9 ]*[0-9][0-9 ]*$' THEN
+            RETURN jsonb_build_object('field', v_field, 'reason', 'invalid');
+        END IF;
+        IF v_field = 'email' AND v_val <> ''
+           AND v_val !~ '^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:].]+(\.[^@[:space:][:cntrl:].]+)+$' THEN
+            RETURN jsonb_build_object('field', v_field, 'reason', 'invalid');
+        END IF;
+        v_out := v_out || jsonb_build_object(v_field, v_val);
+    END LOOP;
+    RETURN v_out;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION rolebyte.contacts_normalise(jsonb) FROM PUBLIC;
+
+-- contacts_refusal — the refusal envelope for what contacts_normalise refused: code
+-- `membership:invalid`, a sentence that names the field and the reason and no value, and the
+-- two as data, `field` and `reason`.
+CREATE OR REPLACE FUNCTION rolebyte.contacts_refusal(p_refused jsonb)
+RETURNS jsonb
+LANGUAGE sql
+SET search_path = util, pg_temp
+AS $$
+    SELECT util.result_error('membership:invalid',
+               (p_refused ->> 'field') ||
+               CASE p_refused ->> 'reason'
+                   WHEN 'too_long' THEN ' is at most 100 characters'
+                   ELSE ' is not valid' END)
+           || jsonb_build_object('field', p_refused ->> 'field', 'reason', p_refused ->> 'reason');
+$$;
+
+REVOKE ALL ON FUNCTION rolebyte.contacts_refusal(jsonb) FROM PUBLIC;
+
+-- contacts_write — set a member's contacts to the normalised ones, with its history line, and
+-- answer whether anything changed. The line says that the contacts were set or cleared, under
+-- the acting person and about the member, and never what they say: the history cannot be
+-- rewritten, so a phone number in it could never be erased. Unchanged contacts write nothing.
+CREATE OR REPLACE FUNCTION rolebyte.contacts_write(p_actor text, p_member rolebyte.user_account, p_contacts jsonb)
+RETURNS boolean
+LANGUAGE plpgsql
+SET search_path = rolebyte, util, pg_temp
+AS $$
+BEGIN
+    IF p_member.contact_position = p_contacts ->> 'position'
+       AND p_member.contact_phone = p_contacts ->> 'phone'
+       AND p_member.contact_email = p_contacts ->> 'email' THEN
+        RETURN false;
+    END IF;
+    UPDATE rolebyte.user_account
+       SET contact_position = p_contacts ->> 'position',
+           contact_phone    = p_contacts ->> 'phone',
+           contact_email    = p_contacts ->> 'email'
+     WHERE id = p_member.id;
+    INSERT INTO rolebyte.event (id, actor, tenant_id, user_id, kind, payload)
+    VALUES (util.generate_ulid(), p_actor, p_member.tenant_id, p_member.id, 'contactsChanged',
+            jsonb_build_object('cleared', p_contacts ->> 'position' = '' AND p_contacts ->> 'phone' = ''
+                                          AND p_contacts ->> 'email' = ''));
+    RETURN true;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION rolebyte.contacts_write(text, rolebyte.user_account, jsonb) FROM PUBLIC;
+
+-- user_contacts_set — an administrator sets the contacts of a member of the tenant: the
+-- position, work phone and work e-mail printed on the papers they prepare. Replaces the three
+-- whole; an empty value clears it. A service is given none. A member whose access is revoked
+-- keeps none, and none is written on them again.
+-- pi_data = { actor, tenantId, userId, contacts: { position, phone, email } }
+-- A refusal of a value is `membership:invalid` carrying `field` (position, phone, email) and
+-- `reason` (too_long, invalid); it never repeats the value.
+CREATE OR REPLACE PROCEDURE rolebyte.user_contacts_set(IN pi_data jsonb, INOUT po_data jsonb)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = rolebyte, util, pg_temp
+AS $$
+DECLARE
+    v_actor  text := NULLIF(btrim(pi_data->>'actor'), '');
+    v_tenant text := NULLIF(btrim(pi_data->>'tenantId'), '');
+    v_user   text := NULLIF(btrim(pi_data->>'userId'), '');
+    v_norm   jsonb;
+    v_member rolebyte.user_account%ROWTYPE;
+BEGIN
+    IF v_actor IS NULL OR v_tenant IS NULL OR v_user IS NULL THEN
+        po_data := util.result_error('membership:invalid', 'actor, tenantId and userId are required');
+        RETURN;
+    END IF;
+    IF jsonb_typeof(pi_data->'contacts') IS DISTINCT FROM 'object' THEN
+        po_data := util.result_error('membership:invalid', 'contacts are required; send empty values to clear them');
+        RETURN;
+    END IF;
+
+    v_norm := rolebyte.contacts_normalise(pi_data->'contacts');
+    IF v_norm ? 'field' THEN
+        po_data := rolebyte.contacts_refusal(v_norm);
+        RETURN;
+    END IF;
+
+    SELECT * INTO v_member FROM rolebyte.user_account
+     WHERE tenant_id = v_tenant AND id = v_user AND status <> 'revoked'
+       FOR UPDATE;
+    IF NOT FOUND THEN
+        po_data := util.result_error('membership:not_found', 'no such member');
+        RETURN;
+    END IF;
+    IF v_member.subject_key LIKE 'svc:%' THEN
+        po_data := util.result_error('membership:invalid', 'a service is given no contacts');
+        RETURN;
+    END IF;
+
+    po_data := util.result_success(jsonb_build_object(
+        'userId', v_user, 'changed', rolebyte.contacts_write(v_actor, v_member, v_norm)));
+EXCEPTION
+    WHEN sqlstate 'P0001' THEN
+        RAISE;
+    WHEN OTHERS THEN
+        RAISE EXCEPTION '%', util.result_error('membership:error', sqlerrm) USING errcode = 'P0001';
+END;
+$$;
+
+REVOKE ALL ON PROCEDURE rolebyte.user_contacts_set(jsonb, jsonb) FROM PUBLIC;
+GRANT EXECUTE ON PROCEDURE rolebyte.user_contacts_set(jsonb, jsonb) TO rolebyte_public;
+
+-- self_contacts_get — a person's own contacts in one workspace.
+-- pi_data = { tenantId, subjectKey }; answer { position, phone, email }.
+-- Only an active member of the workspace has any: anyone else is `membership:not_found`, and so
+-- is a service.
+CREATE OR REPLACE PROCEDURE rolebyte.self_contacts_get(IN pi_data jsonb, INOUT po_data jsonb)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = rolebyte, util, pg_temp
+AS $$
+DECLARE
+    v_tenant  text := NULLIF(btrim(pi_data->>'tenantId'), '');
+    v_subject text := NULLIF(btrim(pi_data->>'subjectKey'), '');
+    v_member  rolebyte.user_account%ROWTYPE;
+BEGIN
+    IF v_tenant IS NULL OR v_subject IS NULL THEN
+        po_data := util.result_error('membership:invalid', 'tenantId and subjectKey are required');
+        RETURN;
+    END IF;
+    SELECT * INTO v_member FROM rolebyte.user_account
+     WHERE tenant_id = v_tenant AND subject_key = v_subject AND status = 'active'
+       AND subject_key NOT LIKE 'svc:%';
+    IF NOT FOUND THEN
+        po_data := util.result_error('membership:not_found', 'no such member');
+        RETURN;
+    END IF;
+    po_data := util.result_success(jsonb_build_object(
+        'position', v_member.contact_position,
+        'phone',    v_member.contact_phone,
+        'email',    v_member.contact_email));
+EXCEPTION
+    WHEN sqlstate 'P0001' THEN
+        RAISE;
+    WHEN OTHERS THEN
+        RAISE EXCEPTION '%', util.result_error('membership:error', sqlerrm) USING errcode = 'P0001';
+END;
+$$;
+
+REVOKE ALL ON PROCEDURE rolebyte.self_contacts_get(jsonb, jsonb) FROM PUBLIC;
+GRANT EXECUTE ON PROCEDURE rolebyte.self_contacts_get(jsonb, jsonb) TO rolebyte_public;
+
+-- self_contacts_set — a person sets their own contacts in one workspace, as an administrator
+-- would (user_contacts_set), under their own name in the history.
+-- pi_data = { tenantId, subjectKey, contacts: { position, phone, email } }
+-- Only an active member of the workspace may; anyone else, and a service, is
+-- `membership:not_found`. A refusal of a value carries `field` and `reason` as above.
+CREATE OR REPLACE PROCEDURE rolebyte.self_contacts_set(IN pi_data jsonb, INOUT po_data jsonb)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = rolebyte, util, pg_temp
+AS $$
+DECLARE
+    v_tenant  text := NULLIF(btrim(pi_data->>'tenantId'), '');
+    v_subject text := NULLIF(btrim(pi_data->>'subjectKey'), '');
+    v_norm    jsonb;
+    v_member  rolebyte.user_account%ROWTYPE;
+BEGIN
+    IF v_tenant IS NULL OR v_subject IS NULL THEN
+        po_data := util.result_error('membership:invalid', 'tenantId and subjectKey are required');
+        RETURN;
+    END IF;
+    IF jsonb_typeof(pi_data->'contacts') IS DISTINCT FROM 'object' THEN
+        po_data := util.result_error('membership:invalid', 'contacts are required; send empty values to clear them');
+        RETURN;
+    END IF;
+
+    v_norm := rolebyte.contacts_normalise(pi_data->'contacts');
+    IF v_norm ? 'field' THEN
+        po_data := rolebyte.contacts_refusal(v_norm);
+        RETURN;
+    END IF;
+
+    SELECT * INTO v_member FROM rolebyte.user_account
+     WHERE tenant_id = v_tenant AND subject_key = v_subject AND status = 'active'
+       AND subject_key NOT LIKE 'svc:%'
+       FOR UPDATE;
+    IF NOT FOUND THEN
+        po_data := util.result_error('membership:not_found', 'no such member');
+        RETURN;
+    END IF;
+
+    po_data := util.result_success(jsonb_build_object(
+        'userId', v_member.id, 'changed', rolebyte.contacts_write(v_subject, v_member, v_norm)));
+EXCEPTION
+    WHEN sqlstate 'P0001' THEN
+        RAISE;
+    WHEN OTHERS THEN
+        RAISE EXCEPTION '%', util.result_error('membership:error', sqlerrm) USING errcode = 'P0001';
+END;
+$$;
+
+REVOKE ALL ON PROCEDURE rolebyte.self_contacts_set(jsonb, jsonb) FROM PUBLIC;
+GRANT EXECUTE ON PROCEDURE rolebyte.self_contacts_set(jsonb, jsonb) TO rolebyte_public;
+
+-- member_contacts_get — the contacts of an active member of the workspace, for a service that
+-- prints them on what that member prepared.
+-- pi_data = { tenantId, subjectKey }; answer { position, phone, email }.
+-- A revoked, invited or unknown member, a service account and another workspace's member are
+-- all `membership:not_found`.
+CREATE OR REPLACE PROCEDURE rolebyte.member_contacts_get(IN pi_data jsonb, INOUT po_data jsonb)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = rolebyte, util, pg_temp
+AS $$
+DECLARE
+    v_tenant  text := NULLIF(btrim(pi_data->>'tenantId'), '');
+    v_subject text := NULLIF(btrim(pi_data->>'subjectKey'), '');
+    v_member  rolebyte.user_account%ROWTYPE;
+BEGIN
+    IF v_tenant IS NULL OR v_subject IS NULL THEN
+        po_data := util.result_error('membership:invalid', 'tenantId and subjectKey are required');
+        RETURN;
+    END IF;
+    SELECT * INTO v_member FROM rolebyte.user_account
+     WHERE tenant_id = v_tenant AND subject_key = v_subject AND status = 'active'
+       AND subject_key NOT LIKE 'svc:%';
+    IF NOT FOUND THEN
+        po_data := util.result_error('membership:not_found', 'no such member');
+        RETURN;
+    END IF;
+    po_data := util.result_success(jsonb_build_object(
+        'position', v_member.contact_position,
+        'phone',    v_member.contact_phone,
+        'email',    v_member.contact_email));
+EXCEPTION
+    WHEN sqlstate 'P0001' THEN
+        RAISE;
+    WHEN OTHERS THEN
+        RAISE EXCEPTION '%', util.result_error('membership:error', sqlerrm) USING errcode = 'P0001';
+END;
+$$;
+
+REVOKE ALL ON PROCEDURE rolebyte.member_contacts_get(jsonb, jsonb) FROM PUBLIC;
+GRANT EXECUTE ON PROCEDURE rolebyte.member_contacts_get(jsonb, jsonb) TO rolebyte_public;
 
 -- history — the append-only promise made queryable: a tenant's membership
 -- events, newest first, one page at a time. The billing seat-count source.
