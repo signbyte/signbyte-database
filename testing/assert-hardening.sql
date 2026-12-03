@@ -166,6 +166,49 @@ BEGIN
         RAISE EXCEPTION 'human group role(s) hold privileges outside their own schema: %', v_bad;
     END IF;
 
+    -- 11. The warehouse's traceability objects (where the estimating location is applied): the service role calls
+    --     exactly the twelve procedures that serve it, and neither it nor PUBLIC can call a helper, a guard or a
+    --     trigger function behind them.
+    IF to_regnamespace('estimating') IS NOT NULL THEN
+        SELECT string_agg(p.proname, ', ')
+          INTO v_bad
+          FROM pg_temp.authored_routine p
+         WHERE p.nspname = 'estimating'
+           AND p.proname IN ('goods_out_rule_standing', 'batch_heat_standing', 'stock_documents_standing',
+                             'document_entry_valid', 'project_exec_class', 'receipt_line_json',
+                             'receipt_line_history', 'stock_document_link_guard', 'batch_heat_guard',
+                             'goods_out_rule_setting_guard', 'stock_document_append_only',
+                             'stock_document_link_append_only', 'batch_heat_append_only',
+                             'goods_out_rule_setting_append_only')
+           AND (has_function_privilege('public', p.oid, 'EXECUTE')
+                OR has_function_privilege('estimating_public', p.oid, 'EXECUTE'));
+        IF v_bad IS NOT NULL THEN
+            RAISE EXCEPTION 'estimating helpers callable by PUBLIC or the service role: %', v_bad;
+        END IF;
+
+        SELECT count(*) INTO v_count
+          FROM pg_temp.authored_routine p
+         WHERE p.nspname = 'estimating'
+           AND p.proname IN ('batch_get', 'batch_heat_set', 'stock_document_attach', 'stock_document_withdraw',
+                             'stock_document_get', 'receipt_line_list', 'receipt_line_get', 'project_materials',
+                             'heat_trace', 'goods_out_check', 'goods_out_rule_get', 'goods_out_rule_set')
+           AND has_function_privilege('estimating_public', p.oid, 'EXECUTE');
+        IF v_count <> 12 THEN
+            RAISE EXCEPTION 'the service role should call 12 traceability procedures, it calls %', v_count;
+        END IF;
+
+        SELECT string_agg(c.relname, ', ')
+          INTO v_bad
+          FROM pg_class c
+         WHERE c.relnamespace = 'estimating'::regnamespace
+           AND c.relname IN ('stock_document', 'stock_document_link', 'batch_heat', 'goods_out_rule_setting')
+           AND (has_table_privilege('public', c.oid, 'SELECT, INSERT, UPDATE, DELETE')
+                OR has_table_privilege('estimating_public', c.oid, 'SELECT, INSERT, UPDATE, DELETE'));
+        IF v_bad IS NOT NULL THEN
+            RAISE EXCEPTION 'traceability tables reachable by PUBLIC or the service role: %', v_bad;
+        END IF;
+    END IF;
+
     RAISE NOTICE 'hardening assertions: all held';
 END
 $$;
